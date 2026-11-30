@@ -8,12 +8,14 @@
     "database": "upload_system",
     "user": "postgres",
     "password": "1234",
-    "poolSize": 5,
+    "poolSize": 20,
     "migrationPath": "migration/init.sql"
   },
   "elasticsearch": {
     "host": "localhost",
     "port": 9200,
-    "index": "user-logs"
+    "index": "user-logs",
+    "bulkSize": 500,
+    "flushIntervalMs": 500
   }
 }
