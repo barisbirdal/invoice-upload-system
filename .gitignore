@@ -13,6 +13,9 @@ target/
 invoice_*.xml
 invoice_*.json
 
+### Log Files ###
+logs/
+
 ### Eclipse ###
 .apt_generated
 .classpath

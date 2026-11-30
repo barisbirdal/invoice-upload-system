@@ -50,6 +50,20 @@
             <artifactId>jackson-databind</artifactId>
             <version>2.16.1</version>
         </dependency>
+
+        <!-- 5. SLF4J + Logback (Profesyonel log basmak için) -->
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <version>1.5.6</version>
+        </dependency>
+
+        <!-- 6. Vert.x WebClient (User loglarını asenkron olarak Elasticsearch'e göndermek için) -->
+        <dependency>
+            <groupId>io.vertx</groupId>
+            <artifactId>vertx-web-client</artifactId>
+            <version>4.5.10</version>
+        </dependency>
     </dependencies>
 
 </project>

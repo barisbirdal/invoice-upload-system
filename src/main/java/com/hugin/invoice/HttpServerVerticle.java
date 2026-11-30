@@ -9,9 +9,16 @@ import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
 import io.vertx.ext.web.handler.BodyHandler;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Instant;
+
+import static com.hugin.invoice.EventBusAddresses.USER_LOG;
 
 public class HttpServerVerticle extends AbstractVerticle {
 
+    private static final Logger logger = LoggerFactory.getLogger(HttpServerVerticle.class);
     private InvoiceService invoiceService;
 
     @Override
@@ -22,11 +29,17 @@ public class HttpServerVerticle extends AbstractVerticle {
         Router router = Router.router(vertx);
         router.route().handler(BodyHandler.create());
 
-        // Herhangi bir beklenmeyen hatada düz "Internal Server Error" yerine JSON hata detayı döner
+        // Her isteğin başlangıç zamanını kaydet (süre ölçümü için)
+        router.route().handler(ctx -> {
+            ctx.put("startTime", System.currentTimeMillis());
+            ctx.next();
+        });
+
+        // Beklenmeyen hatalarda JSON döner ve ERROR seviyesinde user log basar
         router.route().failureHandler(ctx -> {
             Throwable failure = ctx.failure();
             String msg = failure != null ? failure.getMessage() : "Bilinmeyen sunucu hatası";
-            if (failure != null) failure.printStackTrace();
+            sendUserLog(ctx, 400, "ERROR", msg);
             ctx.response()
                     .setStatusCode(400)
                     .putHeader("Content-Type", "application/json; charset=utf-8")
@@ -65,7 +78,7 @@ public class HttpServerVerticle extends AbstractVerticle {
                 .requestHandler(router)
                 .listen(port)
                 .onSuccess(server -> {
-                    System.out.println("HttpServerVerticle: http://localhost:" + port + " adresinde Postman isteklerini dinliyor!");
+                    logger.info("HttpServerVerticle: http://localhost:{} adresinde istekleri dinliyor!", port);
                     startPromise.complete();
                 })
                 .onFailure(startPromise::fail);
@@ -87,15 +100,46 @@ public class HttpServerVerticle extends AbstractVerticle {
     }
 
     private void respond(RoutingContext ctx, Future<?> future) {
-        future.onSuccess(result -> ctx.response()
-                        .putHeader("Content-Type", "application/json; charset=utf-8")
-                        .end(result.toString()))
+        future.onSuccess(result -> {
+                    sendUserLog(ctx, 200, "INFO", "İşlem başarılı");
+                    ctx.response()
+                            .putHeader("Content-Type", "application/json; charset=utf-8")
+                            .end(result.toString());
+                })
                 .onFailure(err -> {
                     int statusCode = (err instanceof ReplyException re) ? re.failureCode() : 400;
+                    int finalCode = statusCode > 0 ? statusCode : 400;
+                    String level = finalCode >= 500 ? "ERROR" : "WARN";
+                    sendUserLog(ctx, finalCode, level, err.getMessage());
+
                     ctx.response()
-                            .setStatusCode(statusCode > 0 ? statusCode : 400)
+                            .setStatusCode(finalCode)
                             .putHeader("Content-Type", "application/json; charset=utf-8")
                             .end(new JsonObject().put("error", err.getMessage()).encode());
                 });
+    }
+
+    // Kullanıcı hareketini EventBus üzerinden UserLogVerticle'a fırlatır
+    private void sendUserLog(RoutingContext ctx, int statusCode, String level, String message) {
+        long startTime = ctx.get("startTime") != null ? ctx.get("startTime") : System.currentTimeMillis();
+        long durationMs = System.currentTimeMillis() - startTime;
+
+        String user = ctx.request().getHeader("X-User");
+        if (user == null || user.isBlank()) {
+            user = "anonymous";
+        }
+
+        JsonObject logEvent = new JsonObject()
+                .put("@timestamp", Instant.now().toString())
+                .put("level", level)
+                .put("user", user)
+                .put("ip", ctx.request().remoteAddress() != null ? ctx.request().remoteAddress().host() : "unknown")
+                .put("method", ctx.request().method().name())
+                .put("path", ctx.request().path())
+                .put("statusCode", statusCode)
+                .put("durationMs", durationMs)
+                .put("message", message != null ? message : "");
+
+        vertx.eventBus().send(USER_LOG, logEvent);
     }
 }
