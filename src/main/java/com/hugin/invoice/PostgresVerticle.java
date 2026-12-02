@@ -11,6 +11,8 @@ import io.vertx.sqlclient.Pool;
 import io.vertx.sqlclient.PoolOptions;
 import io.vertx.sqlclient.Row;
 import io.vertx.sqlclient.Tuple;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -18,13 +20,21 @@ import java.util.List;
 
 import static com.hugin.invoice.EventBusAddresses.*;
 
-// PostgreSQL Verticle: InvoiceRepository interface'ini implemente eder ve sadece 4 tekil EventBus komutunu dinler
+/**
+ * PostgreSQL 17 veritabanı katmanı.
+ * InvoiceRepository arayüzünü implemente eder, başlangıçta harici migration SQL dosyasını çalıştırır
+ * ve EventBus üzerinde yalnızca 4 tekil komutu (db.get, db.insert, db.update, db.delete) dinler.
+ */
 public class PostgresVerticle extends AbstractVerticle implements InvoiceRepository {
 
+    private static final Logger logger = LoggerFactory.getLogger(PostgresVerticle.class);
+
+    // Non-blocking PostgreSQL bağlantı havuzu
     private Pool client;
 
     @Override
     public void start(Promise<Void> startPromise) {
+        // Bağlantı bilgilerini config.json dosyasından oku
         JsonObject dbConfig = config().getJsonObject("db", new JsonObject());
 
         PgConnectOptions connectOptions = new PgConnectOptions()
@@ -34,6 +44,7 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
                 .setUser(dbConfig.getString("user", "postgres"))
                 .setPassword(dbConfig.getString("password", "1234"));
 
+        // Bağlantı havuzu boyutu (yüksek eşzamanlı yük için config.json'da 20 olarak ayarlandı)
         PoolOptions poolOptions = new PoolOptions().setMaxSize(dbConfig.getInteger("poolSize", 5));
         client = PgBuilder.pool()
                 .with(poolOptions)
@@ -43,19 +54,21 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
 
         String migrationPath = dbConfig.getString("migrationPath", "migration/init.sql");
 
+        // Tabloları Java kodu içinde değil, resources/migration/init.sql dosyasını çalıştırarak hazırla
         vertx.fileSystem().readFile(migrationPath)
                 .compose(buffer -> client.query(buffer.toString()).execute())
                 .onSuccess(v -> {
-                    System.out.println("PostgresVerticle: Migration (" + migrationPath + ") başarıyla çalıştırıldı!");
+                    logger.info("PostgresVerticle: Migration ({}) başarıyla çalıştırıldı!", migrationPath);
                     registerConsumers();
                     startPromise.complete();
                 })
                 .onFailure(err -> {
-                    System.err.println("PostgresVerticle Migration hatası: " + err.getMessage());
+                    logger.error("PostgresVerticle Migration hatası: {}", err.getMessage(), err);
                     startPromise.fail(err);
                 });
     }
 
+    /** EventBus üzerindeki 4 tekil DB kanalını dinleyip ilgili Repository metoduna bağlar. */
     private void registerConsumers() {
         vertx.eventBus().<JsonObject>consumer(DB_GET, msg ->
                 get(msg.body()).onSuccess(msg::reply).onFailure(err -> msg.fail(404, err.getMessage())));
@@ -70,13 +83,15 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
                 delete(msg.body()).onSuccess(msg::reply).onFailure(err -> msg.fail(404, err.getMessage())));
     }
 
+    // ==================== TEKİL REPOSITORY KOMUTLARI (GET, INSERT, UPDATE, DELETE) ====================
+
     @Override
     public Future<Object> get(JsonObject query) {
-        String target = query.getString("target", "invoice");
-        return switch (target) {
+        String entity = query.getString("entity", "");
+        return switch (entity) {
             case "customer" -> getCustomers().map(r -> r);
             case "item" -> getItems().map(r -> r);
-            default -> {
+            case "invoice" -> {
                 if (query.containsKey("id")) {
                     yield getInvoiceById(query.getInteger("id")).map(r -> r);
                 } else if (query.containsKey("serial") && query.containsKey("no")) {
@@ -84,46 +99,52 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
                 }
                 yield getInvoices().map(r -> r);
             }
+            default -> Future.failedFuture("Desteklenmeyen entity: " + entity);
         };
     }
 
     @Override
     public Future<JsonObject> insert(JsonObject data) {
-        String target = data.getString("target", "invoice");
-        return switch (target) {
+        String entity = data.getString("entity", "");
+        return switch (entity) {
             case "customer" -> insertCustomer(data);
             case "item" -> insertItem(data);
-            default -> insertInvoice(data);
+            case "invoice" -> insertInvoice(data);
+            default -> Future.failedFuture("Desteklenmeyen entity: " + entity);
         };
     }
 
     @Override
     public Future<JsonObject> update(JsonObject data) {
-        String target = data.getString("target", "invoice");
+        String entity = data.getString("entity", "");
         int id = data.getInteger("id");
-        return switch (target) {
+        return switch (entity) {
             case "customer" -> updateCustomer(id, data);
             case "item" -> updateItem(id, data);
-            default -> updateInvoice(id, data);
+            case "invoice" -> updateInvoice(id, data);
+            default -> Future.failedFuture("Desteklenmeyen entity: " + entity);
         };
     }
 
     @Override
     public Future<JsonObject> delete(JsonObject query) {
-        String target = query.getString("target", "invoice");
+        String entity = query.getString("entity", "");
         int id = query.getInteger("id");
-        return switch (target) {
+        return switch (entity) {
             case "customer" -> deleteCustomer(id);
             case "item" -> deleteItem(id);
-            default -> deleteInvoice(id);
+            case "invoice" -> deleteInvoice(id);
+            default -> Future.failedFuture("Desteklenmeyen entity: " + entity);
         };
     }
 
+    /** PostgreSQL NUMERIC(18,2) kolonlarıyla hassasiyet kaybı yaşamadan çalışmak için BigDecimal dönüşümü. */
     private BigDecimal toDecimal(Double val) {
         return BigDecimal.valueOf(val != null ? val : 0.0);
     }
 
-    // --- POSTGRESQL SORGULARI ($1, $2 ve RETURNING id) ---
+    // ==================== MÜŞTERİ SQL SORGULARI ====================
+
     private Future<JsonArray> getCustomers() {
         return client.query("SELECT id, name, tckn FROM customer ORDER BY id DESC").execute().map(rows -> {
             JsonArray list = new JsonArray();
@@ -137,6 +158,7 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
     private Future<JsonObject> insertCustomer(JsonObject body) {
         String name = body.getString("name");
         String tckn = body.getString("tckn");
+        // preparedQuery ($1, $2): SQL Injection koruması; RETURNING id: oluşan ID'yi tek sorguda döner
         return client.preparedQuery("INSERT INTO customer (name, tckn) VALUES ($1, $2) RETURNING id")
                 .execute(Tuple.of(name, tckn))
                 .map(rows -> new JsonObject().put("id", rows.iterator().next().getInteger("id")).put("name", name).put("tckn", tckn));
@@ -158,6 +180,8 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
                         ? Future.failedFuture("Silinecek müşteri bulunamadı.")
                         : Future.succeededFuture(new JsonObject().put("deleted", true).put("id", id)));
     }
+
+    // ==================== ÜRÜN SQL SORGULARI ====================
 
     private Future<JsonArray> getItems() {
         return client.query("SELECT id, name, price FROM items ORDER BY id DESC").execute().map(rows -> {
@@ -194,6 +218,8 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
                         : Future.succeededFuture(new JsonObject().put("deleted", true).put("id", id)));
     }
 
+    // ==================== FATURA SQL SORGULARI ====================
+
     private Future<JsonArray> getInvoices() {
         String sql = """
                 SELECT i.id, i.serial, i.no, i.total_amount, i.discount_amount, i.payable_amount,
@@ -211,6 +237,7 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
         });
     }
 
+    /** Fatura başlığı, müşteri bilgisi ve ilişkili ürün kalemlerini 2 zincirli sorguyla getirir. */
     private Future<JsonObject> getInvoiceById(int id) {
         String invoiceSql = """
                 SELECT i.id, i.serial, i.no, i.total_amount, i.discount_amount, i.payable_amount,
@@ -273,6 +300,10 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
         });
     }
 
+    /**
+     * Fatura ve kalemlerini atomik Transaction içinde kaydeder.
+     * Kalem ekleme sırasında hata olursa fatura başlığı da otomatik geri alınır (Rollback).
+     */
     private Future<JsonObject> insertInvoice(JsonObject body) {
         String serial = body.getString("serial");
         String no = body.getString("no");
@@ -293,6 +324,7 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
                     .compose(rows -> {
                         int invoiceId = rows.iterator().next().getInteger("id");
                         String insertItemSql = "INSERT INTO invoice_items (invoice_id, item_id, quantity, total) VALUES ($1, $2, $3, $4)";
+                        // Tüm ürün kalemlerini tek seferde (executeBatch) yazarak ağ gidiş-dönüşünü azaltıyoruz
                         List<Tuple> batch = new ArrayList<>();
                         for (int i = 0; i < items.size(); i++) {
                             JsonObject item = items.getJsonObject(i);
@@ -308,6 +340,7 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
         });
     }
 
+    /** Transaction içinde fatura başlığını günceller, eski kalemleri temizler ve yeni kalemleri batch olarak yazar. */
     private Future<JsonObject> updateInvoice(int id, JsonObject body) {
         String serial = body.getString("serial");
         String no = body.getString("no");
@@ -346,6 +379,7 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
         });
     }
 
+    /** Transaction içinde önce faturaya bağlı kalemleri, sonra fatura başlığını siler. */
     private Future<JsonObject> deleteInvoice(int id) {
         return client.withTransaction(conn ->
                 conn.preparedQuery("DELETE FROM invoice_items WHERE invoice_id = $1").execute(Tuple.of(id))
@@ -356,6 +390,7 @@ public class PostgresVerticle extends AbstractVerticle implements InvoiceReposit
         );
     }
 
+    /** Fatura sorgu satırını (Row) standart JsonObject yapısına dönüştüren ortak yardımcı. */
     private JsonObject mapInvoiceRow(Row row) {
         return new JsonObject()
                 .put("id", row.getInteger("id"))

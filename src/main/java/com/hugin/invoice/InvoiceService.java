@@ -8,17 +8,26 @@ import io.vertx.core.json.JsonObject;
 
 import java.nio.charset.StandardCharsets;
 
+/**
+ * İş mantığı (Business Logic) katmanı.
+ * Veri doğrulamaları (TCKN, fiyat, indirim sınırları), fatura hesaplamaları ve
+ * XML/JSON dosya çıktılarının üretimi bu sınıfta yapılır.
+ * Veritabanı, EventBus veya tablo/entity detaylarını bilmez; yalnızca InvoiceManager üzerinden çalışır.
+ */
 public class InvoiceService {
 
     private final Vertx vertx;
-    private final InvoiceRepository manager;
+    private final InvoiceManager invoiceManager;
 
-    public InvoiceService(Vertx vertx, InvoiceRepository manager) {
+    public InvoiceService(Vertx vertx, InvoiceManager invoiceManager) {
         this.vertx = vertx;
-        this.manager = manager;
+        this.invoiceManager = invoiceManager;
     }
 
-    // Hem 2000, hem 2000.50, hem de "2000,50" gibi küsuratlı sayıları güvenle okur
+    /**
+     * JSON'daki sayısal alanları (tam sayı 2000, ondalık 2000.50 veya virgüllü metin "2000,50")
+     * güvenle Double tipine çevirir; geçersiz değer gelirse null döner.
+     */
     private Double parseDecimal(JsonObject obj, String key) {
         Object val = obj.getValue(key);
         if (val == null) return null;
@@ -30,18 +39,20 @@ public class InvoiceService {
         }
     }
 
-    // --- MÜŞTERİ İŞLEMLERİ ---
+    // ==================== MÜŞTERİ İŞLEMLERİ ====================
+
     public Future<Object> getCustomers() {
-        return manager.get(new JsonObject().put("target", "customer"));
+        return invoiceManager.getCustomers();
     }
 
     public Future<JsonObject> createCustomer(JsonObject body) {
         String name = body.getString("name");
         String tckn = body.getString("tckn");
+        // Validasyon: Ad-Soyad boş olamaz ve TCKN tam 11 hane olmalıdır
         if (name == null || name.isBlank() || tckn == null || tckn.length() != 11) {
             return Future.failedFuture("Geçerli bir Ad-Soyad ve 11 haneli TCKN giriniz.");
         }
-        return manager.insert(body.copy().put("target", "customer"));
+        return invoiceManager.createCustomer(body);
     }
 
     public Future<JsonObject> updateCustomer(int id, JsonObject body) {
@@ -50,16 +61,17 @@ public class InvoiceService {
         if (name == null || name.isBlank() || tckn == null || tckn.length() != 11) {
             return Future.failedFuture("Ad-Soyad ve 11 haneli TCKN zorunludur.");
         }
-        return manager.update(body.copy().put("target", "customer").put("id", id));
+        return invoiceManager.updateCustomer(id, body);
     }
 
     public Future<JsonObject> deleteCustomer(int id) {
-        return manager.delete(new JsonObject().put("target", "customer").put("id", id));
+        return invoiceManager.deleteCustomer(id);
     }
 
-    // --- ÜRÜN İŞLEMLERİ ---
+    // ==================== ÜRÜN İŞLEMLERİ ====================
+
     public Future<Object> getItems() {
-        return manager.get(new JsonObject().put("target", "item"));
+        return invoiceManager.getItems();
     }
 
     public Future<JsonObject> createItem(JsonObject body) {
@@ -68,8 +80,7 @@ public class InvoiceService {
         if (name == null || name.isBlank() || price == null || price <= 0) {
             return Future.failedFuture("Geçerli bir ürün adı ve 0'dan büyük fiyat giriniz.");
         }
-        return manager.insert(new JsonObject()
-                .put("target", "item")
+        return invoiceManager.createItem(new JsonObject()
                 .put("name", name.trim())
                 .put("price", price));
     }
@@ -80,18 +91,18 @@ public class InvoiceService {
         if (name == null || name.isBlank() || price == null || price <= 0) {
             return Future.failedFuture("Ürün adı ve 0'dan büyük fiyat zorunludur.");
         }
-        return manager.update(new JsonObject()
-                .put("target", "item")
-                .put("id", id)
+        return invoiceManager.updateItem(id, new JsonObject()
                 .put("name", name.trim())
                 .put("price", price));
     }
 
     public Future<JsonObject> deleteItem(int id) {
-        return manager.delete(new JsonObject().put("target", "item").put("id", id));
+        return invoiceManager.deleteItem(id);
     }
 
-    // --- FATURA İŞLEMLERİ ---
+    // ==================== FATURA İŞLEMLERİ ====================
+
+    /** Veritabanına kayıt atmadan sepetteki ürünlerin toplam, indirim ve ödenecek tutarını hesaplar. */
     public Future<JsonObject> calculateInvoice(JsonObject body) {
         try {
             return Future.succeededFuture(computeSummary(body));
@@ -101,15 +112,17 @@ public class InvoiceService {
     }
 
     public Future<Object> getInvoices() {
-        return manager.get(new JsonObject().put("target", "invoice"));
+        return invoiceManager.getInvoices();
     }
 
+    /** ID verilerek çağrıldığında fatura başlığı, müşteri bilgisi ve ürün kalemleriyle birlikte döner. */
     public Future<Object> getInvoiceById(int id) {
-        return manager.get(new JsonObject().put("target", "invoice").put("id", id));
+        return invoiceManager.getInvoiceById(id);
     }
 
+    /** Seri ve Numara ile fatura arama (fatura silme/sorgulama akışı için). */
     public Future<Object> getInvoiceBySerialAndNo(String serial, String no) {
-        return manager.get(new JsonObject().put("target", "invoice").put("serial", serial).put("no", no));
+        return invoiceManager.getInvoiceBySerialAndNo(serial, no);
     }
 
     public Future<JsonObject> createInvoice(JsonObject body) {
@@ -123,8 +136,9 @@ public class InvoiceService {
         }
 
         try {
-            JsonObject payload = body.copy().mergeIn(computeSummary(body)).put("target", "invoice");
-            return manager.insert(payload);
+            // Hesaplanan özet tutarları payload ile birleştirip (mergeIn) InvoiceManager'a gönder
+            JsonObject payload = body.copy().mergeIn(computeSummary(body));
+            return invoiceManager.createInvoice(payload);
         } catch (IllegalArgumentException e) {
             return Future.failedFuture(e.getMessage());
         }
@@ -141,18 +155,23 @@ public class InvoiceService {
         }
 
         try {
-            JsonObject payload = body.copy().mergeIn(computeSummary(body)).put("target", "invoice").put("id", id);
-            return manager.update(payload);
+            JsonObject payload = body.copy().mergeIn(computeSummary(body));
+            return invoiceManager.updateInvoice(id, payload);
         } catch (IllegalArgumentException e) {
             return Future.failedFuture(e.getMessage());
         }
     }
 
     public Future<JsonObject> deleteInvoice(int id) {
-        return manager.delete(new JsonObject().put("target", "invoice").put("id", id));
+        return invoiceManager.deleteInvoice(id);
     }
 
-    // --- XML VE JSON SERVİSİ ÇIKTI İŞLEMLERİ ---
+    // ==================== XML VE JSON DIŞA AKTARIM (EXPORT) ====================
+
+    /**
+     * Faturayı tüm detaylarıyla veritabanından çeker (.compose ile asenkron zincir),
+     * okunaklı JSON formatında diske yazar ve işlem özetini döner.
+     */
     public Future<JsonObject> exportJson(int id) {
         return getInvoiceById(id).compose(res -> {
             JsonObject invoice = (JsonObject) res;
@@ -166,6 +185,7 @@ public class InvoiceService {
         });
     }
 
+    /** Faturayı veritabanından çeker, standart XML yapısına dönüştürüp diske asenkron kaydeder. */
     public Future<JsonObject> exportXml(int id) {
         return getInvoiceById(id).compose(res -> {
             JsonObject invoice = (JsonObject) res;
@@ -180,6 +200,11 @@ public class InvoiceService {
         });
     }
 
+    /**
+     * Fatura hesaplama ve indirim doğrulama motoru.
+     * - PERCENT: %0 ile %100 aralığı zorunludur.
+     * - AMOUNT: Negatif olamaz ve toplam tutarı aşamaz.
+     */
     private JsonObject computeSummary(JsonObject body) {
         JsonArray items = body.getJsonArray("items", new JsonArray());
         String discountType = body.getString("discountType", "AMOUNT");
@@ -224,6 +249,7 @@ public class InvoiceService {
                 .put("payableAmount", totalAmount - discountAmount);
     }
 
+    /** Fatura JsonObject verisini hiyerarşik XML dokümanına dönüştürür. */
     private String buildInvoiceXml(JsonObject inv) {
         JsonObject customer = inv.getJsonObject("customer", new JsonObject());
         JsonArray items = inv.getJsonArray("items", new JsonArray());

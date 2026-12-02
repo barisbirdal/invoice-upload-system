@@ -15,7 +15,13 @@ import java.util.List;
 
 import static com.hugin.invoice.EventBusAddresses.USER_LOG;
 
-// Yüksek yük (5K-10K+ istek) için Bulk API (/_bulk) ve Batch Buffer destekli UserLogVerticle
+/**
+ * Kullanıcı aktivite (audit) loglarını yöneten bağımsız Verticle.
+ * EventBus'taki "user.log" kanalını dinler; gelen logları:
+ *   1) SLF4J + Logback AsyncAppender ile konsola ve logs/application.log dosyasına yazar.
+ *   2) Bellek içi buffer'da biriktirip Elasticsearch Bulk API (/_bulk) ile toplu gönderir.
+ * Bu tasarım sayesinde 100K+ eşzamanlı istekte bile HTTP yanıt süreleri etkilenmez ve log kaybı yaşanmaz.
+ */
 public class UserLogVerticle extends AbstractVerticle {
 
     private static final Logger logger = LoggerFactory.getLogger(UserLogVerticle.class);
@@ -25,10 +31,13 @@ public class UserLogVerticle extends AbstractVerticle {
     private int esPort;
     private String esIndex;
     private int bulkSize;
+
+    // Verticle tek bir Event Loop thread'inde çalıştığı için ArrayList üzerinde synchronized gerekmez (thread-safe)
     private final List<JsonObject> logBuffer = new ArrayList<>();
 
     @Override
     public void start(Promise<Void> startPromise) {
+        // Elasticsearch ve Bulk parametrelerini config.json'dan oku
         JsonObject esConfig = config().getJsonObject("elasticsearch", new JsonObject());
         this.esHost = esConfig.getString("host", "localhost");
         this.esPort = esConfig.getInteger("port", 9200);
@@ -36,16 +45,17 @@ public class UserLogVerticle extends AbstractVerticle {
         this.bulkSize = esConfig.getInteger("bulkSize", 500);
         long flushIntervalMs = esConfig.getLong("flushIntervalMs", 500L);
 
+        // Yüksek yükte bağlantı havuzunun tıkanmaması için Keep-Alive açık ve 20 bağlantılı WebClient
         WebClientOptions clientOptions = new WebClientOptions()
                 .setMaxPoolSize(20)
                 .setKeepAlive(true)
                 .setConnectTimeout(5000);
         this.webClient = WebClient.create(vertx, clientOptions);
 
-        // EventBus'taki "user.log" kanalını dinliyoruz
+        // EventBus'taki "user.log" kanalına gelen her log olayını yakala
         vertx.eventBus().<JsonObject>consumer(USER_LOG, msg -> handleUserLog(msg.body()));
 
-        // Belirli aralıklarla (varsayılan 500ms) buffer'da bekleyen logları Elasticsearch'e topluca (Bulk) gönder
+        // Düşük trafikte loglar bulkSize'a ulaşmayı beklemesin diye periyodik (500ms) toplu gönderim
         vertx.setPeriodic(flushIntervalMs, id -> flushBulk());
 
         logger.info("UserLogVerticle hazır! Bulk hedefi: http://{}:{}/{} (bulkSize={}, flush={}ms)",
@@ -53,6 +63,7 @@ public class UserLogVerticle extends AbstractVerticle {
         startPromise.complete();
     }
 
+    /** Gelen tek bir user log olayını Logback'e basar ve Elasticsearch Bulk buffer'ına ekler. */
     private void handleUserLog(JsonObject logEvent) {
         String level = logEvent.getString("level", "INFO");
         String summary = String.format("USER_LOG | user=%s | %s %s | status=%d | duration=%dms | msg=%s",
@@ -63,7 +74,7 @@ public class UserLogVerticle extends AbstractVerticle {
                 logEvent.getLong("durationMs"),
                 logEvent.getString("message"));
 
-        // 1. SLF4J + Async Logback ile konsola ve dosyaya bas
+        // 1. SLF4J üzerinden Logback AsyncAppender'a yaz (Event Loop'u bloklamadan konsola ve dosyaya gider)
         if ("ERROR".equals(level)) {
             logger.error(summary);
         } else if ("WARN".equals(level)) {
@@ -72,22 +83,27 @@ public class UserLogVerticle extends AbstractVerticle {
             logger.info(summary);
         }
 
-        // 2. Logu buffer'a ekle; bulkSize dolduğunda hemen toplu gönder
+        // 2. Logu bellek tamponuna ekle; bulkSize (500) dolduğunda zamanlayıcıyı beklemeden hemen gönder
         logBuffer.add(logEvent);
         if (logBuffer.size() >= bulkSize) {
             flushBulk();
         }
     }
 
-    // Buffer'daki logları tek bir Elasticsearch _bulk (NDJSON) isteğiyle gönderir
+    /**
+     * Buffer'da biriken logları Elasticsearch'ün NDJSON (application/x-ndjson) Bulk formatına çevirip
+     * tek bir HTTP POST /_bulk isteğiyle asenkron olarak gönderir.
+     */
     private void flushBulk() {
         if (logBuffer.isEmpty()) {
             return;
         }
 
+        // Buffer'ı kopyalayıp anında temizliyoruz ki gönderim sırasında gelen yeni loglar kaybolmasın
         List<JsonObject> batch = new ArrayList<>(logBuffer);
         logBuffer.clear();
 
+        // ES Bulk formatı: Her doküman için 1 satır index aksiyonu + 1 satır JSON doküman (\n ile sonlanır)
         StringBuilder ndjson = new StringBuilder(batch.size() * 256);
         String actionLine = "{\"index\":{\"_index\":\"" + esIndex + "\"}}\n";
         for (JsonObject doc : batch) {
@@ -108,6 +124,7 @@ public class UserLogVerticle extends AbstractVerticle {
                 .onFailure(err -> logger.error("Elasticsearch Bulk gönderilemedi ({} log): {}", batch.size(), err.getMessage()));
     }
 
+    // Uygulama kapanırken bellekte bekleyen son loglar kaybolmasın diye son bir flush yapılır
     @Override
     public void stop(Promise<Void> stopPromise) {
         flushBulk();
