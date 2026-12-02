@@ -1,9 +1,9 @@
 package com.hugin.invoice;
 
 import io.vertx.core.AbstractVerticle;
-import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.eventbus.Message;
 import io.vertx.core.eventbus.ReplyException;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.Router;
@@ -14,26 +14,21 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Instant;
 
+import static com.hugin.invoice.EventBusAddresses.INVOICE_SERVICE;
 import static com.hugin.invoice.EventBusAddresses.USER_LOG;
 
 /**
  * REST API sunucu katmanı.
- * Dış dünyadan (Postman / Frontend) gelen HTTP isteklerini karşılar,
- * iş mantığı için InvoiceService'i çağırır ve her isteğin sonucunu
- * EventBus üzerinden UserLogVerticle'a (Elasticsearch/Kibana) loglar.
+ * Yalnızca HTTP görevlerini yürütür: dış dünyadan (Postman / Frontend) gelen HTTP isteklerini karşılar,
+ * EventBus üzerinden InvoiceVerticle'a iletir, sonucu JSON yanıt olarak döner ve
+ * her isteği asenkron olarak UserLogVerticle'a (Elasticsearch/Kibana) loglar.
  */
 public class HttpServerVerticle extends AbstractVerticle {
 
     private static final Logger logger = LoggerFactory.getLogger(HttpServerVerticle.class);
-    private InvoiceService invoiceService;
 
     @Override
     public void start(Promise<Void> startPromise) {
-        // Katman bağlantıları: HttpServerVerticle -> InvoiceService -> InvoiceManager -> PostgresManager -> EventBus -> PostgresVerticle
-        InvoiceRepository postgresManager = new PostgresManager(vertx);
-        InvoiceManager invoiceManager = new InvoiceManager(postgresManager);
-        this.invoiceService = new InvoiceService(vertx, invoiceManager);
-
         Router router = Router.router(vertx);
 
         // Gelen HTTP isteklerinin JSON body içeriğini okuyabilmek için BodyHandler eklenir
@@ -68,30 +63,32 @@ public class HttpServerVerticle extends AbstractVerticle {
         });
 
         // --- MÜŞTERİ ENDPOINT'LERİ (CRUD) ---
-        router.get("/api/customers").handler(ctx -> respond(ctx, invoiceService.getCustomers()));
-        router.post("/api/customers").handler(ctx -> respond(ctx, invoiceService.createCustomer(safeBody(ctx))));
-        router.put("/api/customers/:id").handler(ctx -> respond(ctx, invoiceService.updateCustomer(pathId(ctx), safeBody(ctx))));
-        router.delete("/api/customers/:id").handler(ctx -> respond(ctx, invoiceService.deleteCustomer(pathId(ctx))));
+        router.get("/api/customers").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "getCustomers")));
+        router.post("/api/customers").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "createCustomer").put("body", safeBody(ctx))));
+        router.put("/api/customers/:id").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "updateCustomer").put("id", pathId(ctx)).put("body", safeBody(ctx))));
+        router.delete("/api/customers/:id").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "deleteCustomer").put("id", pathId(ctx))));
 
         // --- ÜRÜN ENDPOINT'LERİ (CRUD) ---
-        router.get("/api/items").handler(ctx -> respond(ctx, invoiceService.getItems()));
-        router.post("/api/items").handler(ctx -> respond(ctx, invoiceService.createItem(safeBody(ctx))));
-        router.put("/api/items/:id").handler(ctx -> respond(ctx, invoiceService.updateItem(pathId(ctx), safeBody(ctx))));
-        router.delete("/api/items/:id").handler(ctx -> respond(ctx, invoiceService.deleteItem(pathId(ctx))));
+        router.get("/api/items").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "getItems")));
+        router.post("/api/items").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "createItem").put("body", safeBody(ctx))));
+        router.put("/api/items/:id").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "updateItem").put("id", pathId(ctx)).put("body", safeBody(ctx))));
+        router.delete("/api/items/:id").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "deleteItem").put("id", pathId(ctx))));
 
         // --- FATURA ENDPOINT'LERİ (Hesaplama, CRUD, Arama) ---
-        router.post("/api/invoices/calculate").handler(ctx -> respond(ctx, invoiceService.calculateInvoice(safeBody(ctx))));
-        router.get("/api/invoices").handler(ctx -> respond(ctx, invoiceService.getInvoices()));
-        router.get("/api/invoices/search").handler(ctx ->
-                respond(ctx, invoiceService.getInvoiceBySerialAndNo(ctx.request().getParam("serial"), ctx.request().getParam("no"))));
-        router.get("/api/invoices/:id").handler(ctx -> respond(ctx, invoiceService.getInvoiceById(pathId(ctx))));
-        router.post("/api/invoices").handler(ctx -> respond(ctx, invoiceService.createInvoice(safeBody(ctx))));
-        router.put("/api/invoices/:id").handler(ctx -> respond(ctx, invoiceService.updateInvoice(pathId(ctx), safeBody(ctx))));
-        router.delete("/api/invoices/:id").handler(ctx -> respond(ctx, invoiceService.deleteInvoice(pathId(ctx))));
+        router.post("/api/invoices/calculate").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "calculateInvoice").put("body", safeBody(ctx))));
+        router.get("/api/invoices").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "getInvoices")));
+        router.get("/api/invoices/search").handler(ctx -> dispatch(ctx, new JsonObject()
+                .put("action", "getInvoiceBySerialAndNo")
+                .put("serial", ctx.request().getParam("serial"))
+                .put("no", ctx.request().getParam("no"))));
+        router.get("/api/invoices/:id").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "getInvoiceById").put("id", pathId(ctx))));
+        router.post("/api/invoices").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "createInvoice").put("body", safeBody(ctx))));
+        router.put("/api/invoices/:id").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "updateInvoice").put("id", pathId(ctx)).put("body", safeBody(ctx))));
+        router.delete("/api/invoices/:id").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "deleteInvoice").put("id", pathId(ctx))));
 
         // --- XML VE JSON SERVİSİ ÇIKTI ENDPOINT'LERİ ---
-        router.post("/api/invoices/:id/export/json").handler(ctx -> respond(ctx, invoiceService.exportJson(pathId(ctx))));
-        router.post("/api/invoices/:id/export/xml").handler(ctx -> respond(ctx, invoiceService.exportXml(pathId(ctx))));
+        router.post("/api/invoices/:id/export/json").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "exportJson").put("id", pathId(ctx))));
+        router.post("/api/invoices/:id/export/xml").handler(ctx -> dispatch(ctx, new JsonObject().put("action", "exportXml").put("id", pathId(ctx))));
 
         // Port numarasını config.json'dan oku (varsayılan: 8080)
         int port = config().getJsonObject("http", new JsonObject()).getInteger("port", 8080);
@@ -127,11 +124,13 @@ public class HttpServerVerticle extends AbstractVerticle {
     }
 
     /**
-     * Service katmanından dönen Future'ı HTTP cevabına dönüştürür.
+     * HTTP isteğini EventBus üzerinden InvoiceVerticle'a gönderir ve dönen sonucu HTTP yanıtına çevirir.
      * Başarıda 200 OK + INFO log; hatada uygun HTTP durum kodu (400/404/500) + WARN/ERROR log üretir.
      */
-    private void respond(RoutingContext ctx, Future<?> future) {
-        future.onSuccess(result -> {
+    private void dispatch(RoutingContext ctx, JsonObject payload) {
+        vertx.eventBus().request(INVOICE_SERVICE, payload)
+                .map(Message::body)
+                .onSuccess(result -> {
                     sendUserLog(ctx, 200, "INFO", "İşlem başarılı");
                     ctx.response()
                             .putHeader("Content-Type", "application/json; charset=utf-8")

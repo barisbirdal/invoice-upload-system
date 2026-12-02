@@ -2,19 +2,19 @@ package com.hugin.invoice;
 
 /**
  * Sistemdeki tüm Vert.x EventBus kanal adreslerini tek merkezde tutan sabitler sınıfı.
- * 'final' olarak tanımlanmıştır (kalıtım alınamaz) ve 'private' constructor ile nesne üretimi engellenmiştir.
- * Amaç: Kod içinde tırnak arası string (magic string) yazım hatalarını önlemek.
+ * Her dinleyici Verticle'ın tek ve net bir EventBus adresi vardır (1 Verticle = 1 Kanal).
+ * 'final' olarak tanımlanmıştır ve 'private' constructor ile nesne üretimi engellenmiştir.
  */
 public final class EventBusAddresses {
 
     private EventBusAddresses() {}
 
-    // Veritabanı katmanı (InvoiceManager -> PostgresVerticle) için 4 tekil CRUD komutu
-    public static final String DB_GET = "db.get";
-    public static final String DB_INSERT = "db.insert";
-    public static final String DB_UPDATE = "db.update";
-    public static final String DB_DELETE = "db.delete";
+    // İş mantığı katmanı (HttpServerVerticle -> InvoiceVerticle)
+    public static final String INVOICE_SERVICE = "invoice.service";
 
-    // Kullanıcı hareketlerini (HttpServerVerticle -> UserLogVerticle) taşıyan asenkron log kanalı
+    // Veritabanı katmanı (PostgresManager -> PostgresVerticle)
+    public static final String POSTGRES_SERVICE = "postgres.service";
+
+    // Asenkron loglama katmanı (HttpServerVerticle -> UserLogVerticle)
     public static final String USER_LOG = "user.log";
 }
